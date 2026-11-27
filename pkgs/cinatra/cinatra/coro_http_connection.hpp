@@ -126,7 +126,7 @@ class coro_http_connection
         break;
       }
       if (ec) {
-        if (ec != asio::error::eof) {
+        if (!is_connection_end(ec)) {
           CINATRA_LOG_WARNING << "read http header error: " << ec.message();
         }
         close();
@@ -318,6 +318,9 @@ class coro_http_connection
         }
       }
 
+      if (has_closed_) {
+        break;
+      }
       if (!response_.get_delay()) {
         if (head_buf_.size()) {
           if (type == content_type::multipart ||
@@ -360,7 +363,7 @@ class coro_http_connection
                                                  "invalid http protocol");
                 co_await reply();
                 close();
-                break;
+                co_return;
               }
 
               head_buf_.consume(pos + TWO_CRCF.length());
@@ -389,9 +392,7 @@ class coro_http_connection
             }
 
             auto [write_ec, _] = co_await async_write(asio::buffer(resp_str_));
-            if (write_ec) {
-              CINATRA_LOG_ERROR << "async_write error: " << write_ec.message();
-              close();
+            if (!finish_http_write(write_ec)) {
               co_return;
             }
           }
@@ -407,7 +408,8 @@ class coro_http_connection
         keep_alive_ = false;
       }
 
-      if (!keep_alive_) {
+      const bool should_close = !keep_alive_ || has_closed_;
+      if (should_close) {
         // now in io thread, so can close socket immediately.
         close();
       }
@@ -421,6 +423,9 @@ class coro_http_connection
       multi_buf_ = true;
       if (need_shrink_every_time_) {
         body_.shrink_to_fit();
+      }
+      if (should_close) {
+        break;
       }
     }
 
@@ -445,13 +450,7 @@ class coro_http_connection
       std::tie(ec, size) = co_await async_write(asio::buffer(resp_str_));
     }
 
-    if (ec) {
-      CINATRA_LOG_ERROR << "async_write error: " << ec.message();
-      close();
-      co_return false;
-    }
-
-    co_return true;
+    co_return finish_http_write(ec);
   }
 
   std::string local_address() {
@@ -499,13 +498,7 @@ class coro_http_connection
     std::vector<asio::const_buffer> buffers;
     buffers.push_back(asio::buffer(message));
     auto [ec, _] = co_await async_write(buffers);
-    if (ec) {
-      CINATRA_LOG_ERROR << "async_write error: " << ec.message();
-      close();
-      co_return false;
-    }
-
-    co_return true;
+    co_return finish_http_write(ec);
   }
 
   async_simple::coro::Lazy<bool> begin_chunked() {
@@ -919,7 +912,7 @@ class coro_http_connection
   auto get_executor() { return executor_; }
 
   void close(bool need_cb = true) {
-    if (has_closed_) {
+    if (has_closed_.exchange(true)) {
       return;
     }
 
@@ -931,7 +924,6 @@ class coro_http_connection
                      if (need_cb && quit_cb_) {
                        quit_cb_(conn_id_);
                      }
-                     has_closed_ = true;
                    });
   }
 
@@ -953,6 +945,24 @@ class coro_http_connection
   }
 
  private:
+  bool is_connection_end(const std::error_code &ec) const {
+    return ec == asio::error::eof || ec == asio::error::broken_pipe ||
+           ec == asio::error::connection_reset ||
+           (has_closed_ && (ec == asio::error::operation_aborted ||
+                            ec == asio::error::bad_descriptor));
+  }
+
+  bool finish_http_write(const std::error_code &ec) {
+    if (!ec) {
+      return true;
+    }
+    if (!is_connection_end(ec)) {
+      CINATRA_LOG_ERROR << "async_write error: " << ec.message();
+    }
+    close();
+    return false;
+  }
+
   async_simple::coro::Lazy<bool> write_chunked_owned(std::string chunked_data,
                                                      bool eof = false) {
     response_.set_delay(true);
@@ -960,13 +970,7 @@ class coro_http_connection
     std::string chunk_size_str;
     to_chunked_buffers(buffers, chunk_size_str, chunked_data, eof);
     auto [ec, _] = co_await async_write(buffers);
-    if (ec) {
-      CINATRA_LOG_ERROR << "async_write error: " << ec.message();
-      close();
-      co_return false;
-    }
-
-    co_return true;
+    co_return finish_http_write(ec);
   }
 
   async_simple::coro::Lazy<bool> write_sse_payload() {

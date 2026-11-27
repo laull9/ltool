@@ -30,6 +30,11 @@ Cinatra 原生使用 `#include "asio/..."`、`#include "async_simple/..."`、
 新版 libc++（LLVM 21+/Apple clang 21+）已移除 `std::vector::__end_`，无条件实例化会编译失败；
 条件不满足时 `resize()` 本就退回 `std::vector::resize`，行为不变。
 
+`cinatra/coro_http_connection.hpp` 在对端关闭或重置连接时结束当前请求。
+HTTP 响应、流水线响应和分块写入遇到 EPIPE 或 ECONNRESET 会关闭连接并向调用方报告失败；
+其他写入错误仍输出诊断。本端已发起关闭时，待处理操作的取消或描述符失效也按连接结束处理。
+升级后用 LIM 的中途取消 Range 下载回归核对此行为。
+
 升级 Cinatra 时：重新拷入新版后执行 `python3 pkgs/cinatra_fix_relative_includes.py`
 （脚本幂等，可重复运行）。此改动不影响外部使用者以 `-I pkgs/cinatra` 方式
 使用 cinatra 本身。
